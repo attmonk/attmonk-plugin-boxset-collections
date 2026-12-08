@@ -2,6 +2,7 @@ package boxsets
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,6 +24,8 @@ type fakeHost struct {
 	status   []string
 	settings map[string]any
 	maxKeys  int
+	// statusCh, when set, receives every status write.
+	statusCh chan string
 }
 
 func (h *fakeHost) SaveSettings(_ context.Context, values map[string]any) error {
@@ -34,8 +37,12 @@ func (h *fakeHost) SaveSettings(_ context.Context, values map[string]any) error 
 
 func (h *fakeHost) SetStatus(_ context.Context, report string) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.status = append(h.status, report)
+	ch := h.statusCh
+	h.mu.Unlock()
+	if ch != nil {
+		ch <- report
+	}
 	return nil
 }
 
@@ -66,22 +73,24 @@ func (h *fakeHost) WriteState(_ context.Context, k string, v []byte) error {
 // fakeAPI is an in-memory Silo: movies point at box sets, and box sets
 // with fewer than two movies answer 404 as Silo does.
 type fakeAPI struct {
-	movieBoxSet map[string]string // movie -> box set ("" for none)
-	series      []silo.SeriesRef
-	seriesErr   error
-	boxSets     map[string]silo.BoxSet
-	collections map[string]*silo.Collection
-	members     map[string][]string
-	groups      []silo.Group
-	lookups     []string
-	boxSetReads int
-	deleteErr   error
-	lookupErr   map[string]error
-	readErr     map[string]error
-	slowMovies  time.Duration
-	sourceErr   error
-	uploads     []string
-	nextID      int
+	movieBoxSet  map[string]string // movie -> box set ("" for none)
+	series       []silo.SeriesRef
+	onLookup     func(contentID string)
+	sourceWrites int
+	seriesErr    error
+	boxSets      map[string]silo.BoxSet
+	collections  map[string]*silo.Collection
+	members      map[string][]string
+	groups       []silo.Group
+	lookups      []string
+	boxSetReads  int
+	deleteErr    error
+	lookupErr    map[string]error
+	readErr      map[string]error
+	slowMovies   time.Duration
+	sourceErr    error
+	uploads      []string
+	nextID       int
 }
 
 func newFakeAPI() *fakeAPI {
@@ -108,6 +117,9 @@ func (f *fakeAPI) Series(context.Context, string) ([]silo.SeriesRef, error) {
 	return slices.Clone(f.series), f.seriesErr
 }
 func (f *fakeAPI) ItemBoxSet(ctx context.Context, cid, lib string) (*silo.BoxSet, error) {
+	if f.onLookup != nil {
+		f.onLookup(cid)
+	}
 	f.lookups = append(f.lookups, cid)
 	if err := f.lookupErr[cid]; err != nil {
 		return nil, err
@@ -170,9 +182,14 @@ func (f *fakeAPI) RenameGroup(_ context.Context, id, name string) error {
 }
 func (f *fakeAPI) CreateCollection(_ context.Context, n silo.NewCollection) (silo.Collection, error) {
 	gid := n.GroupID
-	c := &silo.Collection{ID: f.id("c"), Title: n.Title, Description: n.Description, Slug: n.Slug, GroupID: &gid}
+	c := &silo.Collection{ID: f.id("c"), Title: n.Title, Description: n.Description, Slug: n.Slug, GroupID: &gid, SourceConfig: n.SourceConfig}
 	f.collections[c.ID] = c
 	return *c, nil
+}
+func (f *fakeAPI) SetSourceConfig(_ context.Context, id string, config json.RawMessage) error {
+	f.collections[id].SourceConfig = config
+	f.sourceWrites++
+	return nil
 }
 func (f *fakeAPI) UpdateCollection(_ context.Context, id, title, desc string) error {
 	f.collections[id].Title, f.collections[id].Description = title, desc

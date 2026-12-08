@@ -13,6 +13,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,6 +88,7 @@ type API interface {
 	RenameGroup(ctx context.Context, id, name string) error
 	CreateCollection(ctx context.Context, n silo.NewCollection) (silo.Collection, error)
 	UpdateCollection(ctx context.Context, id, title, description string) error
+	SetSourceConfig(ctx context.Context, id string, config json.RawMessage) error
 	DeleteCollection(ctx context.Context, id string) error
 	Members(ctx context.Context, collectionID string) ([]string, error)
 	AddMember(ctx context.Context, collectionID, contentID string, position int) error
@@ -124,6 +126,10 @@ type Syncer struct {
 	state *syncState
 	// lastStatus is the Last sync text last written; guarded by mu.
 	lastStatus string
+	// prog is where the running sync is (progress.go); guarded by mu.
+	prog progress
+	// progressTicks paces the Last sync box's progress updates.
+	progressTicks func() (<-chan time.Time, func())
 
 	// running is set while a Run's background sync is going; wg lets tests
 	// wait for it.
@@ -144,7 +150,8 @@ func New(log *slog.Logger, host Host, newAPI func(baseURL, apiKey string) API) *
 	}
 	return &Syncer{
 		log: log, host: host, newAPI: newAPI, stale: map[string]bool{}, now: time.Now,
-		newTVDB: func(apiKey, pin string) TVDB { return tvdb.New("", apiKey, pin) },
+		progressTicks: defaultProgressTicks,
+		newTVDB:       func(apiKey, pin string) TVDB { return tvdb.New("", apiKey, pin) },
 	}
 }
 
@@ -275,9 +282,13 @@ const lastReportKey = "last_report"
 func (s *Syncer) syncAndRecord(ctx context.Context, full bool) {
 	start := time.Now()
 	cfg := s.config()
-	s.setStatus(fmt.Sprintf("Sync started %s (%s), plugin v%s, TV franchises: %s, TheTVDB key: %s.\nIf this stays for more than an hour, the sync stopped before finishing.",
-		start.UTC().Format(time.RFC3339), runKind(full), s.Version, onOff(cfg.TVFranchises), presence(cfg.TVDBAPIKey != "")))
+	header := fmt.Sprintf("Sync started %s (%s), plugin v%s, movie box sets: %s, TV franchises: %s, TheTVDB key: %s.\nA first sync of a large library can take an hour; later syncs only look up what changed.",
+		start.UTC().Format(time.RFC3339), runKind(full), s.Version, onOff(cfg.MovieBoxSets), onOff(cfg.TVFranchises), presence(cfg.TVDBAPIKey != ""))
+	s.setProgress("", "", 0)
+	s.setStatus(progressText(header, s.progressLine(), 0))
+	stopProgress := s.watchProgress(header, start)
 	report, err := s.Sync(ctx, full)
+	stopProgress()
 	s.setStatus(statusText(report, err, cfg, full, start, time.Now(), s.Version))
 	record := report.Map()
 	record["full"] = full
@@ -545,6 +556,9 @@ func (s *Syncer) Sync(ctx context.Context, full bool) (Report, error) {
 		// The sync's context may be spent; what it learned still counts.
 		sctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
+		if err := s.saveExclusions(sctx, st.excluding, st.excludingBoxSets); err != nil {
+			report.Errors = append(report.Errors, "adding deleted collections to the excluded settings: "+err.Error())
+		}
 		if err := s.saveState(sctx, st); err != nil {
 			report.Errors = append(report.Errors, err.Error())
 			s.log.Warn("box set collections: could not save state", "error", err)
@@ -580,13 +594,7 @@ func (s *Syncer) Sync(ctx context.Context, full bool) (Report, error) {
 		report.Libraries++
 	}
 	if cfg.SeriesEnabled() {
-		err := s.syncSeries(ctx, api, cfg, full, stale, &report)
-		if len(st.excluding) > 0 {
-			if xerr := s.excludeLists(cfg, st.excluding); xerr != nil {
-				report.Errors = append(report.Errors, "adding deleted franchises to the excluded lists: "+xerr.Error())
-			}
-		}
-		if err != nil {
+		if err := s.syncSeries(ctx, api, cfg, full, stale, &report); err != nil {
 			s.pending.Lock()
 			for id := range stale {
 				s.stale[id] = true
@@ -614,6 +622,7 @@ func (s *Syncer) Sync(ctx context.Context, full bool) (Report, error) {
 }
 
 func (s *Syncer) syncLibrary(ctx context.Context, api API, cfg Config, lib Library, full bool, stale map[string]bool, report *Report) error {
+	s.setProgress("Movies: listing movies", lib.Name, 0)
 	movies, err := api.Movies(ctx, lib.ID)
 	if err != nil {
 		return fmt.Errorf("listing movies: %w", err)
@@ -636,7 +645,9 @@ func (s *Syncer) syncLibrary(ctx context.Context, api API, cfg Config, lib Libra
 	// means some box sets are unknown rather than gone, so nothing is
 	// removed (see below).
 	failed := 0
+	s.setProgress("Movies: looking up box sets", lib.Name, len(movies))
 	for _, id := range movies {
+		s.stepProgress()
 		if _, done := next[id]; done {
 			continue
 		}
@@ -689,7 +700,10 @@ func (s *Syncer) syncLibrary(ctx context.Context, api API, cfg Config, lib Libra
 	// movies of, or when box sets are off.
 	want := map[string]silo.BoxSet{}
 	unreadable := map[string]bool{}
-	for _, id := range distinctBoxSets(next) {
+	boxSetIDs := distinctBoxSets(next)
+	s.setProgress("Movies: reading box sets", lib.Name, len(boxSetIDs))
+	for _, id := range boxSetIDs {
+		s.stepProgress()
 		if b, ok := found[id]; ok {
 			want[id] = b
 			continue
@@ -729,7 +743,7 @@ func (s *Syncer) syncLibrary(ctx context.Context, api API, cfg Config, lib Libra
 			return false, nil
 		}
 	}
-	return s.apply(ctx, api, lib, movieKind(cfg), want, unreadable, failed, confirmGone, report)
+	return s.apply(ctx, api, lib, s.movieKind(cfg), want, unreadable, failed, confirmGone, report)
 }
 
 // collectionKind is one family of collections the plugin owns: its slug
@@ -746,10 +760,52 @@ type collectionKind struct {
 	// as excluded, where the admin can see and undo it. Without it the
 	// deletion is remembered in the plugin's state.
 	excludeOnDelete func(id string)
+	// sourceConfig, when set, is the source_config a collection of this
+	// kind carries (see boxSetSourceConfig).
+	sourceConfig func(id string) json.RawMessage
 }
 
-func movieKind(cfg Config) collectionKind {
-	return collectionKind{slugPrefix: collectionSlugPrefix, groupSlug: groupSlug, groupName: cfg.GroupName, noun: "box set"}
+func (s *Syncer) movieKind(cfg Config) collectionKind {
+	return collectionKind{
+		slugPrefix: collectionSlugPrefix, groupSlug: groupSlug, groupName: cfg.GroupName, noun: "box set",
+		excluded: func(id string) bool {
+			return cfg.ExcludedBoxSet(id) || (s.state != nil && s.state.excludingBoxSets[id])
+		},
+		excludeOnDelete: func(id string) {
+			if s.state != nil {
+				s.state.excludingBoxSets[id] = true
+			}
+		},
+		sourceConfig: boxSetSourceConfig,
+	}
+}
+
+// boxSetSourceConfig marks a box set collection as a copy of its TMDB
+// collection. Silo leaves a collection marked this way out of a movie
+// page's collection row when the page already shows the same box set, so
+// the franchise isn't shown twice. Silo syncs only collections of type
+// tmdb or mdblist itself, so this marker on a manual collection hands
+// nothing over to it.
+func boxSetSourceConfig(id string) json.RawMessage {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 {
+		return nil
+	}
+	return json.RawMessage(fmt.Sprintf(`{"mode":"tmdb_collection","collection_id":%d}`, n))
+}
+
+// sameSource reports whether a collection's source_config already names
+// the same TMDB collection as want.
+func sameSource(have, want json.RawMessage) bool {
+	type source struct {
+		Mode         string `json:"mode"`
+		CollectionID int64  `json:"collection_id"`
+	}
+	var h, w source
+	if json.Unmarshal(want, &w) != nil {
+		return true
+	}
+	return json.Unmarshal(have, &h) == nil && h == w
 }
 
 // apply brings a library's collections of one kind in line with want,
@@ -842,16 +898,22 @@ func (s *Syncer) apply(ctx context.Context, api API, lib Library, kind collectio
 			report.addError(lib, "renaming the %q group to %q: %v", group.Name, name, err)
 		}
 	}
+	s.setProgress("Updating "+kind.noun+" collections", lib.Name, len(want))
 	for _, id := range sortedKeys(want) {
+		s.stepProgress()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		b := want[id]
 		c, exists := have[id]
 		if !exists {
+			var source json.RawMessage
+			if kind.sourceConfig != nil {
+				source = kind.sourceConfig(id)
+			}
 			c, err = api.CreateCollection(ctx, silo.NewCollection{
 				LibraryID: lib.ID, Title: b.Title, Description: b.Overview,
-				Slug: kind.slugPrefix + id, GroupID: groupID,
+				Slug: kind.slugPrefix + id, GroupID: groupID, SourceConfig: source,
 			})
 			if err != nil {
 				report.addError(lib, "creating %q: %v", b.Title, err)
@@ -862,7 +924,19 @@ func (s *Syncer) apply(ctx context.Context, api API, lib Library, kind collectio
 		if s.state != nil {
 			s.state.set(ownedMap, s.state.owned, ownedKey(lib.ID, kind.slugPrefix+id), c.ID)
 		}
+		marked := false
+		if exists && kind.sourceConfig != nil {
+			// Collections made before the marker existed get it now.
+			if want := kind.sourceConfig(id); want != nil && !sameSource(c.SourceConfig, want) {
+				if err := api.SetSourceConfig(ctx, c.ID, want); err != nil {
+					report.addError(lib, "marking %q as a TMDB box set: %v", c.Title, err)
+				} else {
+					marked = true
+				}
+			}
+		}
 		changed, err := s.reconcile(ctx, api, c, b, exists)
+		changed = changed || marked
 		if err != nil {
 			report.addError(lib, "updating %q: %v", b.Title, err)
 			continue
@@ -874,26 +948,38 @@ func (s *Syncer) apply(ctx context.Context, api API, lib Library, kind collectio
 	return nil
 }
 
-// excludeLists adds TheTVDB lists to the excluded lists setting, keeping
-// every other setting as Silo sent it, and updates the plugin's copy.
-func (s *Syncer) excludeLists(cfg Config, ids map[string]bool) error {
-	all := slices.Clone(cfg.ExcludedLists)
-	for id := range ids {
-		all = append(all, id)
+// saveExclusions adds TheTVDB lists and box sets whose collections the
+// admin deleted to the excluded settings, in one write that keeps every
+// other setting as the plugin last received it, and updates the plugin's
+// copy.
+func (s *Syncer) saveExclusions(ctx context.Context, lists, boxSets map[string]bool) error {
+	if len(lists) == 0 && len(boxSets) == 0 {
+		return nil
 	}
-	all = ParseListIDs(strings.Join(all, ","))
+	cfg := s.config()
+	merge := func(have []string, add map[string]bool) []string {
+		all := slices.Clone(have)
+		for id := range add {
+			all = append(all, id)
+		}
+		return ParseListIDs(strings.Join(all, ","))
+	}
+	excludedLists, excludedBoxSets := merge(cfg.ExcludedLists, lists), merge(cfg.ExcludedBoxSets, boxSets)
 	values := maps.Clone(cfg.Raw)
 	if values == nil {
 		values = map[string]any{}
 	}
-	values[fieldExcludedLists] = strings.Join(all, ", ")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	if len(lists) > 0 {
+		values[fieldExcludedLists] = strings.Join(excludedLists, ", ")
+	}
+	if len(boxSets) > 0 {
+		values[fieldExcludedBoxSets] = strings.Join(excludedBoxSets, ", ")
+	}
 	if err := s.host.SaveSettings(ctx, values); err != nil {
 		return err
 	}
 	s.mu.Lock()
-	s.cfg.ExcludedLists, s.cfg.Raw = all, values
+	s.cfg.ExcludedLists, s.cfg.ExcludedBoxSets, s.cfg.Raw = excludedLists, excludedBoxSets, values
 	s.mu.Unlock()
 	return nil
 }
@@ -918,6 +1004,12 @@ func (s *Syncer) noteDeletions(lib Library, kind collectionKind, have map[string
 			continue
 		}
 		if value == deletedMark {
+			if kind.excludeOnDelete != nil {
+				// A deletion 1.1.4 kept out of sight moves into the
+				// setting, where the admin can see and undo it.
+				kind.excludeOnDelete(id)
+				s.state.drop(ownedMap, s.state.owned, key)
+			}
 			if b, ok := want[id]; ok {
 				report.Skipped = append(report.Skipped, fmt.Sprintf("%s (%s, you deleted it)", b.Title, id))
 				delete(want, id)

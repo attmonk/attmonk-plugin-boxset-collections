@@ -2,6 +2,7 @@ package boxsets
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -145,19 +146,25 @@ func TestExcludingAListRemovesItsCollection(t *testing.T) {
 	}
 }
 
-func TestDeletedBoxSetIsNotMadeAgain(t *testing.T) {
-	s, api, _ := setup(t)
-	ctx := context.Background()
+// boxSetFixture is a movie library with one box set (TMDB collection 10).
+func boxSetFixture(t *testing.T) (*Syncer, *fakeAPI, *fakeHost) {
+	t.Helper()
+	s, api, host := setup(t)
 	api.boxSets["10"] = silo.BoxSet{ID: "10", Title: "Alien"}
 	api.movieBoxSet = map[string]string{"m1": "10", "m2": "10"}
-	if _, err := s.Sync(ctx, true); err != nil {
+	if _, err := s.Sync(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
-	c := api.bySlug("box-set-10")
-	if c == nil {
+	if api.bySlug("box-set-10") == nil {
 		t.Fatal("box set not made")
 	}
-	delete(api.collections, c.ID)
+	return s, api, host
+}
+
+func TestDeletedBoxSetIsExcludedAndCanComeBack(t *testing.T) {
+	s, api, host := boxSetFixture(t)
+	ctx := context.Background()
+	delete(api.collections, api.bySlug("box-set-10").ID)
 	for range 2 {
 		if _, err := s.Sync(ctx, true); err != nil {
 			t.Fatal(err)
@@ -165,6 +172,78 @@ func TestDeletedBoxSetIsNotMadeAgain(t *testing.T) {
 		if api.bySlug("box-set-10") != nil {
 			t.Fatal("a deleted box set was made again")
 		}
+	}
+	if got, _ := host.settings["excluded_box_sets"].(string); got != "10" || host.settings["api_key"] != "k" {
+		t.Fatalf("settings = %v, want box set 10 excluded and the API key kept", host.settings)
+	}
+	value, _ := structpb.NewStruct(map[string]any{"api_key": "k", "excluded_box_sets": ""})
+	if err := s.Configure(ctx, []*pluginv1.ConfigEntry{{Key: "settings", Value: value}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if api.bySlug("box-set-10") == nil {
+		t.Fatal("a box set removed from the excluded setting did not come back")
+	}
+}
+
+// 1.1.4 kept box set deletions in hidden state; 1.1.5 moves them into the
+// setting, where they can be undone.
+func TestHiddenBoxSetDeletionMovesIntoTheSetting(t *testing.T) {
+	s, api, host := boxSetFixture(t)
+	ctx := context.Background()
+	delete(api.collections, api.bySlug("box-set-10").ID)
+	st, err := s.loadState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.set(ownedMap, st.owned, ownedKey("lib", "box-set-10"), deletedMark)
+	if err := s.saveState(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := host.settings["excluded_box_sets"].(string); got != "10" {
+		t.Fatalf("excluded box sets = %q, want the 1.1.4 deletion moved in", got)
+	}
+	if api.bySlug("box-set-10") != nil {
+		t.Fatal("the deleted box set came back during the move")
+	}
+}
+
+func TestBoxSetAndFranchiseDeletionsShareOneSave(t *testing.T) {
+	s, api, _ := setupSeries(t)
+	host := s.host.(*fakeHost)
+	ctx := context.Background()
+	api.boxSets["10"] = silo.BoxSet{ID: "10", Title: "Alien"}
+	api.movieBoxSet = map[string]string{"m1": "10", "m2": "10"}
+	if _, err := s.Sync(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	delete(api.collections, api.bySlug("box-set-10").ID)
+	delete(api.collections, api.bySlug("tvdb-list-7").ID)
+	if _, err := s.Sync(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if host.settings["excluded_box_sets"] != "10" || host.settings["excluded_tvdb_lists"] != "7" {
+		t.Fatalf("settings = %v, want both deletions saved", host.settings)
+	}
+}
+
+func TestExcludingABoxSetRemovesItsCollection(t *testing.T) {
+	s, api, _ := boxSetFixture(t)
+	ctx := context.Background()
+	value, _ := structpb.NewStruct(map[string]any{"api_key": "k", "excluded_box_sets": "10"})
+	if err := s.Configure(ctx, []*pluginv1.ConfigEntry{{Key: "settings", Value: value}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sync(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if api.bySlug("box-set-10") != nil {
+		t.Fatal("an excluded box set kept its collection")
 	}
 }
 
@@ -226,5 +305,35 @@ func TestRunWhileASyncRunsSaysSo(t *testing.T) {
 	got := host.status[len(host.status)-1]
 	if !strings.HasPrefix(got, "Sync started earlier") || !strings.Contains(got, "this sync is still running") {
 		t.Fatalf("status = %q", got)
+	}
+}
+
+// Box set collections carry the TMDB collection marker Silo reads to leave
+// them out of a movie page's collection row when that page already shows
+// the box set. Franchises don't: no box set row stands in for them.
+func TestBoxSetCollectionsCarryTheTMDBMarker(t *testing.T) {
+	s, api, _ := setupSeries(t)
+	ctx := context.Background()
+	api.boxSets["1241"] = silo.BoxSet{ID: "1241", Title: "Harry Potter"}
+	api.movieBoxSet = map[string]string{"m1": "1241", "m2": "1241"}
+	if _, err := s.Sync(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(api.bySlug("box-set-1241").SourceConfig); got != `{"mode":"tmdb_collection","collection_id":1241}` {
+		t.Fatalf("box set source_config = %s", got)
+	}
+	if got := api.bySlug("tvdb-list-7").SourceConfig; len(got) != 0 {
+		t.Fatalf("franchise source_config = %s, want none", got)
+	}
+
+	// A collection made before the marker existed gets it once.
+	api.bySlug("box-set-1241").SourceConfig = json.RawMessage(`{}`)
+	for range 2 {
+		if _, err := s.Sync(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if api.sourceWrites != 1 || !sameSource(api.bySlug("box-set-1241").SourceConfig, boxSetSourceConfig("1241")) {
+		t.Fatalf("source writes = %d, config %s; want one write adding the marker", api.sourceWrites, api.bySlug("box-set-1241").SourceConfig)
 	}
 }
