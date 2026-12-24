@@ -25,6 +25,10 @@
     {
       "os": "linux",
       "arch": "arm64"
+    },
+    {
+      "os": "darwin",
+      "arch": "arm64"
     }
   ],
   "global_config_schema": [

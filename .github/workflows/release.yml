@@ -1,90 +1,56 @@
 name: Release
 
+# Versioning and publication: attmonk/silo-plugins/RELEASING.md.
+#
+# A push to main, or Actions -> Release -> Run workflow, plans the version from
+# the Conventional Commits since the last v* tag, bumps manifest.json, runs the
+# tests, then pushes a chore(release) commit and an annotated v* tag as the
+# attmonk-ci GitHub App. That tag push runs this workflow again: it tests,
+# builds the three binaries, publishes the GitHub release with checksums.txt,
+# and finally updates the ATTMonk plugin catalog.
+
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
   workflow_dispatch:
-
-env:
-  ATTMONK_CI_EMAIL: '342793482+attmonk-ci[bot]@users.noreply.github.com'
+    inputs:
+      version:
+        description: Version without a leading v. Blank picks it from the commits (at least a patch).
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  version:
+  plan:
+    name: Plan release
+    if: github.ref_type == 'branch'
+    # One release at a time; a newer push waits and then releases everything since the last tag.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    uses: attmonk/silo-plugins/.github/workflows/release-plugin.yml@main
+    with:
+      auto: ${{ github.event_name == 'push' }}
+      version: ${{ inputs.version }}
+      commit-message: "chore(release): Box Set Collections {version}"
+      tag-message: Box Set Collections v{version}
+      verify: GOWORK=off go vet ./... && GOWORK=off go test ./...
+    secrets: inherit
+
+  test:
+    name: Test
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
-    steps:
-      - name: Get an attmonk-ci token
-        id: app
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: 5324952
-          private-key: ${{ secrets.ATTMONK_CI_APPKEY || secrets.ATTMONK_CI_APP_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          token: ${{ steps.app.outputs.token }}
-
-      - name: Determine version
-        id: version
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            tag="${GITHUB_REF_NAME}"
-            version="${tag#v}"
-          else
-            # Auto-increment patch from latest tag.
-            latest=$(git tag -l 'v*' --sort=-v:refname | head -n1)
-            if [ -z "$latest" ]; then
-              version="1.0.0"
-            else
-              base="${latest#v}"
-              IFS='.' read -r major minor patch <<< "$base"
-              patch=$((patch + 1))
-              version="${major}.${minor}.${patch}"
-            fi
-            tag="v${version}"
-
-            # Update manifest.json so the catalog tool sees the correct version.
-            jq --arg v "$version" '.version = $v' manifest.json > manifest.tmp && mv manifest.tmp manifest.json
-            git config user.name "attmonk-ci"
-            git config user.email "$ATTMONK_CI_EMAIL"
-            git add manifest.json
-            git commit -m "chore: bump version to ${version}"
-            git tag "$tag"
-            # Push only the tag; the tag's commit carries the bumped manifest.
-            git push origin "refs/tags/${tag}"
-          fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-
-  build:
-    needs: version
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            goos: linux
-            goarch: amd64
-          - os: ubuntu-latest
-            goos: linux
-            goarch: arm64
-    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.version.outputs.tag }}
 
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26'
+          go-version-file: go.mod
 
       - name: Reject committed local SDK replaces
         run: |
@@ -93,32 +59,70 @@ jobs:
             exit 1
           fi
 
+      - name: Check the tag matches manifest.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          manifest_version="$(jq -r .version manifest.json)"
+          if [[ "${TAG#v}" != "${manifest_version}" ]]; then
+            echo "Tag ${TAG} does not match manifest.json version ${manifest_version}." >&2
+            exit 1
+          fi
+
+      - name: Vet
+        env:
+          GOWORK: off
+        run: go vet ./...
+
+      - name: Test
+        env:
+          GOWORK: off
+        run: go test ./...
+
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
       - name: Build plugin binary
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: '0'
           GOWORK: off
+          TAG: ${{ github.ref_name }}
         run: |
           mkdir -p dist
-          binary="plugin-${GOOS}-${GOARCH}"
-          version="${{ needs.version.outputs.version }}"
+          version="${TAG#v}"
+          # Plugin-specific names: the catalog's checksums.txt is keyed by file name.
+          binary="boxset-collections-${version}-${GOOS}-${GOARCH}"
           go build -trimpath -ldflags="-s -w -X main.version=${version}" -o "dist/${binary}" .
-          checksum=$(shasum -a 256 "dist/${binary}" | awk '{print $1}')
-          printf '%s  %s\n' "$checksum" "$binary" > dist/checksums.txt
-          sed "s/__CHECKSUM__/${checksum}/" manifest.json > "dist/manifest-${GOOS}-${GOARCH}.json"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: plugin-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: |
-            dist/plugin-${{ matrix.goos }}-${{ matrix.goarch }}
-            dist/checksums.txt
-            dist/manifest-${{ matrix.goos }}-${{ matrix.goarch }}.json
+          path: dist/*
+          if-no-files-found: error
 
   release:
-    needs: [version, build]
+    name: Publish release
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - name: Get an attmonk-ci token
@@ -130,31 +134,33 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
 
-      - uses: actions/checkout@v6
-
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: release
+          merge-multiple: true
 
-      - name: Prepare release assets
-        run: |
-          mkdir -p release
-          : > release/checksums.txt
-          for dir in artifacts/plugin-*; do
-            platform=$(basename "$dir" | sed 's/plugin-//')
-            cp "${dir}/plugin-${platform}" "release/plugin-${platform}"
-            cat "${dir}/checksums.txt" >> release/checksums.txt
-          done
-          sort -u -o release/checksums.txt release/checksums.txt
+      - name: Write checksums.txt
+        working-directory: release
+        run: sha256sum -- boxset-collections-* | sort -k2 > checksums.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ steps.app.outputs.token }}
-          tag_name: ${{ needs.version.outputs.tag }}
           files: |
-            release/plugin-linux-amd64
-            release/plugin-linux-arm64
+            release/boxset-collections-*
             release/checksums.txt
           generate_release_notes: true
+
+  catalog:
+    name: Update catalog
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    uses: attmonk/silo-plugins/.github/workflows/publish-plugin.yml@main
+    with:
+      plugin-id: neilmc78.collections.boxsets
+      display-name: Box Set Collections
+      asset-prefix: boxset-collections-{version}-
+      sync-manifest: true
+    secrets: inherit

@@ -84,7 +84,7 @@ Versions before 1.1.4 used one storage key per collection, and Silo allows a plu
 
 1. For movie box sets, turn on **Box sets** for your movie libraries in the library settings (Metadata), if they are not on already.
 2. In **Admin → API Keys**, create a key with **no scopes** for the server Owner account, or for another administrator. Profile PINs don't matter, because API keys skip them. The Owner account is the best choice: other admins can't revoke or change keys on it.
-3. Install the plugin from **Admin → Plugins**, then paste the key under its **Settings → Silo connection**. Turn **Movie box sets** and **TV Franchises via theTVDB.com** on or off as you like; each works without the other, and turning one off hides its options. **Silo URL** is needed only if the plugin can't reach Silo on the address the server reports for itself.
+3. Install **Box Set Collections** from **Admin → Plugins** (it is listed in the ATTMonk plugin catalog), then paste the key under its **Settings → Silo connection**. Turn **Movie box sets** and **TV Franchises via theTVDB.com** on or off as you like; each works without the other, and turning one off hides its options. **Silo URL** is needed only if the plugin can't reach Silo on the address the server reports for itself.
 4. Restart Silo, by restarting its container or service. Silo only lists a plugin's scheduled tasks at startup, and the restart also runs the first sync.
 5. Under **Admin → Scheduled Tasks**, find **Sync box set collections (neilmc78.collections.boxsets)** in the System category and give it a daily schedule. Silo's own **Sync Movie Box Sets** is a different task: it builds the box set data this plugin reads.
 
@@ -96,4 +96,4 @@ The plugin stays under Silo's rate limit for API keys (10 requests a second, hal
 make build-all
 ```
 
-Releases are built by the **Release** workflow, which publishes linux amd64 and arm64 binaries.
+Releases follow [RELEASING.md](https://github.com/attmonk/silo-plugins/blob/main/RELEASING.md) in the ATTMonk catalog. The **Release** workflow picks the version from the Conventional Commits on `main`, tags it, and the tag build tests, publishes `boxset-collections-<version>-{linux-amd64,linux-arm64,darwin-arm64}` with `checksums.txt`, and updates the catalog.
