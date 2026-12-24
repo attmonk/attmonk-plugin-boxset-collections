@@ -1,6 +1,6 @@
 # Box Set Collections for Silo
 
-Maintained by [ATTMonk](https://github.com/attmonk).
+Maintained by [ATTMonk](https://github.com/attmonk). Originally written by [neilmc78](https://github.com/neilmc78/silo-plugin-boxset-collections); this fork keeps its plugin ID (`neilmc78.collections.boxsets`) so existing installations and their collections carry over. Licensed under AGPL-3.0-or-later.
 
 A Silo plugin that shows every box set as a collection. Each box set Silo has formed in a movie library gets a matching collection in a **Box Sets** group under that library's Collections. Franchises then appear wherever collections do: the Collections tab, collection rows on Home, and Jellyfin apps.
 
